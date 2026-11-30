@@ -109,14 +109,13 @@ private nonisolated enum ScrollGate {
 
     private static let lock = OSAllocatedUnfairLock(initialState: State())
 
-    /// True while a 4-finger gesture is on the trackpad.
-    static var isActive: Bool {
-        lock.withLock { CFAbsoluteTimeGetCurrent() < $0.suppressedUntil }
-    }
-
-    /// True after lift-off, used to drop coasting/inertia scroll events.
-    static var isMomentumSuppressed: Bool {
-        lock.withLock { CFAbsoluteTimeGetCurrent() < $0.momentumSuppressedUntil }
+    /// Single check for the event tap, so each scroll event takes one lock.
+    static func shouldSuppress(momentumPhase: Int64) -> Bool {
+        let now = CFAbsoluteTimeGetCurrent()
+        return lock.withLock { state in
+            now < state.suppressedUntil
+                || (now < state.momentumSuppressedUntil && momentumPhase != 0)
+        }
     }
 
     /// Holds suppression for the lifetime of an active 4-finger gesture.
@@ -203,10 +202,10 @@ private nonisolated enum GestureRecognizer {
                 let fingers = state.maxFingers
                 let dx = state.lastX - state.startX
                 let dy = state.lastY - state.startY
-                let movement = sqrt(dx * dx + dy * dy)
+                let movementSquared = dx * dx + dy * dy
                 state = State()
                 guard duration >= 0, duration <= tapDurationLimit,
-                      movement <= tapMovementLimit else {
+                      movementSquared <= tapMovementLimit * tapMovementLimit else {
                     return nil
                 }
                 if fingers == 4 { return .playPause }
@@ -253,7 +252,7 @@ private nonisolated enum GestureRecognizer {
             if count > state.maxFingers {
                 let dx = state.lastX - state.startX
                 let dy = state.lastY - state.startY
-                if sqrt(dx * dx + dy * dy) < settleMovement {
+                if dx * dx + dy * dy < settleMovement * settleMovement {
                     state.maxFingers = count
                     if count == 4 { ScrollGate.extend() }
                     state.startDate = timestamp
@@ -302,18 +301,30 @@ private let contactCallback: MTContactCallback = { device, contacts, fingerCount
     var sumY: Float = 0
 
     if let contacts {
+        // Count first: positions are only needed for 3- and 4-finger
+        // gestures, so ordinary one- and two-finger scrolling stays cheap.
         for index in 0..<frameCount {
             let contact = contacts.advanced(by: index * MTLayout.stride)
             let state = contact.loadUnaligned(fromByteOffset: MTLayout.state, as: UInt32.self)
-            guard MTLayout.isFingerPresent(state) else { continue }
+            if MTLayout.isFingerPresent(state) { presentCount += 1 }
+        }
 
-            let x = contact.loadUnaligned(fromByteOffset: MTLayout.normalizedX, as: Float.self)
-            let y = contact.loadUnaligned(fromByteOffset: MTLayout.normalizedY, as: Float.self)
-            guard x.isFinite, y.isFinite, (0...1).contains(x), (0...1).contains(y) else { continue }
+        if presentCount >= 3 {
+            var validCount = 0
+            for index in 0..<frameCount {
+                let contact = contacts.advanced(by: index * MTLayout.stride)
+                let state = contact.loadUnaligned(fromByteOffset: MTLayout.state, as: UInt32.self)
+                guard MTLayout.isFingerPresent(state) else { continue }
 
-            sumX += x
-            sumY += y
-            presentCount += 1
+                let x = contact.loadUnaligned(fromByteOffset: MTLayout.normalizedX, as: Float.self)
+                let y = contact.loadUnaligned(fromByteOffset: MTLayout.normalizedY, as: Float.self)
+                guard x.isFinite, y.isFinite, (0...1).contains(x), (0...1).contains(y) else { continue }
+
+                sumX += x
+                sumY += y
+                validCount += 1
+            }
+            presentCount = validCount
         }
     }
 
@@ -343,13 +354,11 @@ private let eventTapCallback: @convention(c) (CGEventTapProxy, CGEventType, CGEv
     case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp:
         return ClickGate.isActive ? nil : Unmanaged.passUnretained(event)
     case .scrollWheel:
-        if ScrollGate.isActive {
-            return nil
-        }
         // After lift-off only inertia is left to swallow: let a fresh
         // two-finger scroll through, but not the swiped page coasting.
-        if ScrollGate.isMomentumSuppressed,
-           event.getIntegerValueField(.scrollWheelEventMomentumPhase) != 0 {
+        if ScrollGate.shouldSuppress(
+            momentumPhase: event.getIntegerValueField(.scrollWheelEventMomentumPhase)
+        ) {
             return nil
         }
         return Unmanaged.passUnretained(event)
