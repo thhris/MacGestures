@@ -5,7 +5,7 @@ struct MacGesturesApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        MenuBarExtra("MacGestures", systemImage: "hand.raised.fingers.spread") {
+        MenuBarExtra("MacGestures", systemImage: "rectangle.and.hand.point.up.left") {
             ContentView()
         }
         .menuBarExtraStyle(.window)
