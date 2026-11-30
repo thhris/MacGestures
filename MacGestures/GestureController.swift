@@ -7,8 +7,6 @@ import CoreGraphics
 import Foundation
 import os
 
-private nonisolated let gestureLog = Logger(subsystem: "MacGestures", category: "Gestures")
-
 private typealias MTDeviceRef = UnsafeMutableRawPointer
 private typealias MTContactCallback = @convention(c) (Int32, UnsafeRawPointer?, Int32, Double, Int32) -> Int32
 
@@ -209,7 +207,6 @@ private nonisolated enum GestureRecognizer {
                 state = State()
                 guard duration >= 0, duration <= tapDurationLimit,
                       movement <= tapMovementLimit else {
-                    gestureLog.debug("Tap rejected: fingers=\(fingers), duration=\(duration)s, movement=\(movement)")
                     return nil
                 }
                 if fingers == 4 { return .playPause }
@@ -407,11 +404,7 @@ private enum MediaKeys {
     }
 
     private static var accessGranted: Bool {
-        guard AXIsProcessTrusted() else {
-            gestureLog.error("Accessibility access is disabled; tap actions cannot be posted")
-            return false
-        }
-        return true
+        AXIsProcessTrusted()
     }
 
     /// Posts a genuine media key event. A regular `CGEvent` with virtualKey
@@ -476,14 +469,8 @@ final class GestureController {
         guard devices.isEmpty else { return }
         MediaKeys.requestAccessIfNeeded()
         installClickTap()
-        guard let api = MultitouchAPI.shared else {
-            gestureLog.error("MultitouchSupport unavailable")
-            return
-        }
-        guard let deviceList = api.createList()?.takeRetainedValue() else {
-            gestureLog.error("No multitouch devices")
-            return
-        }
+        guard let api = MultitouchAPI.shared else { return }
+        guard let deviceList = api.createList()?.takeRetainedValue() else { return }
 
         for index in 0..<CFArrayGetCount(deviceList) {
             guard let rawDevice = CFArrayGetValueAtIndex(deviceList, index) else { continue }
@@ -494,8 +481,6 @@ final class GestureController {
             api.start(device, 0)
             devices.append(device)
         }
-
-        gestureLog.info("Listening on \(self.devices.count) device(s)")
     }
 
     func stop() {
@@ -510,15 +495,11 @@ final class GestureController {
             Unmanaged<AnyObject>.fromOpaque(device).release()
         }
         devices.removeAll()
-        gestureLog.info("Stopped")
     }
 
     private func installClickTap() {
         guard clickTap == nil else { return }
-        guard AXIsProcessTrusted() else {
-            gestureLog.error("Accessibility access is disabled; cannot suppress trackpad input")
-            return
-        }
+        guard AXIsProcessTrusted() else { return }
 
         let types: [CGEventType] = [
             .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
@@ -532,17 +513,13 @@ final class GestureController {
             eventsOfInterest: mask,
             callback: eventTapCallback,
             userInfo: nil
-        ) else {
-            gestureLog.error("Could not create input suppression tap")
-            return
-        }
+        ) else { return }
 
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
         clickTap = tap
         clickTapSource = source
-        gestureLog.info("Input suppression installed")
     }
 
     private func removeClickTap() {
@@ -560,24 +537,20 @@ final class GestureController {
         switch action {
         case .volumeUp:
             SystemVolume.adjust(by: 0.05)
-            gestureLog.info("Volume up")
         case .volumeDown:
             SystemVolume.adjust(by: -0.05)
-            gestureLog.info("Volume down")
         case .playPause:
             // Collapse duplicate callbacks from the same physical tap.
             let now = ProcessInfo.processInfo.systemUptime
             guard now - lastPlayPauseUptime > 0.2 else { return }
             lastPlayPauseUptime = now
             MediaKeys.playPause()
-            gestureLog.info("Play / Pause")
         case .middleClick:
             // Collapse duplicate callbacks from the same physical tap.
             let now = ProcessInfo.processInfo.systemUptime
             guard now - lastMiddleClickUptime > 0.2 else { return }
             lastMiddleClickUptime = now
             MediaKeys.middleClick()
-            gestureLog.info("Middle click")
         }
     }
 }
