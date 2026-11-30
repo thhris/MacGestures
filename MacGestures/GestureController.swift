@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import AudioToolbox
 import CoreAudio
@@ -71,16 +72,69 @@ private enum MTLayout {
     static let normalizedX = 32
     static let normalizedY = 36
 
-    /// A light tap frequently skips the "Touching" state (4) and only reports
-    /// StartInRange (1) / MakeTouch (3) followed by BreakTouch (5). Treat the
-    /// whole in-range window as "finger present" so light taps are not
-    /// dropped, while LingerInRange (6) and OutOfRange (7) count as lift-off.
     static func isFingerPresent(_ state: UInt32) -> Bool {
         (1...5).contains(state)
     }
 }
 
-// MARK: - Gesture recognition
+/// Suppresses trackpad-generated left/right clicks while a 3- or 4-finger
+/// gesture is in progress, so tap-to-click and secondary-click don't also fire.
+private nonisolated enum ClickGate {
+    private struct State {
+        var suppressedUntil: CFAbsoluteTime = 0
+    }
+
+    private static let lock = OSAllocatedUnfairLock(initialState: State())
+
+    static var isActive: Bool {
+        lock.withLock { CFAbsoluteTimeGetCurrent() < $0.suppressedUntil }
+    }
+
+    /// Holds suppression for the lifetime of an active gesture.
+    static func extend() {
+        lock.withLock { $0.suppressedUntil = CFAbsoluteTimeGetCurrent() + 1.5 }
+    }
+
+    /// Releases suppression shortly after lift-off, since the system click can
+    /// arrive a frame or two after the final touch frame.
+    static func finish() {
+        lock.withLock { $0.suppressedUntil = CFAbsoluteTimeGetCurrent() + 0.25 }
+    }
+}
+
+/// Suppresses the scroll events the system still sends for a 4-finger swipe
+private nonisolated enum ScrollGate {
+    private struct State {
+        var suppressedUntil: CFAbsoluteTime = 0
+        var momentumSuppressedUntil: CFAbsoluteTime = 0
+    }
+
+    private static let lock = OSAllocatedUnfairLock(initialState: State())
+
+    /// True while a 4-finger gesture is on the trackpad.
+    static var isActive: Bool {
+        lock.withLock { CFAbsoluteTimeGetCurrent() < $0.suppressedUntil }
+    }
+
+    /// True after lift-off, used to drop coasting/inertia scroll events.
+    static var isMomentumSuppressed: Bool {
+        lock.withLock { CFAbsoluteTimeGetCurrent() < $0.momentumSuppressedUntil }
+    }
+
+    /// Holds suppression for the lifetime of an active 4-finger gesture.
+    static func extend() {
+        lock.withLock { $0.suppressedUntil = CFAbsoluteTimeGetCurrent() + 0.3 }
+    }
+
+    /// Keeps eating inertia after lift-off so the page does not coast.
+    static func finish() {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.withLock {
+            $0.suppressedUntil = now + 0.15
+            $0.momentumSuppressedUntil = now + 1.5
+        }
+    }
+}
 
 private enum GestureAction {
     case volumeUp
@@ -107,8 +161,7 @@ private nonisolated enum GestureRecognizer {
 
     private static nonisolated let state = OSAllocatedUnfairLock(initialState: State())
 
-    // A swipe must be clearly vertical: horizontal system swipes must never
-    // change volume.
+    // A swipe must be clearly vertical: horizontal system swipes do not change volume
     private static nonisolated let swipeThreshold: Float = 0.08
     private static nonisolated let swipeAxisRatio: Float = 2
     // Taps use net centroid displacement instead of accumulated path length:
@@ -124,6 +177,22 @@ private nonisolated enum GestureRecognizer {
             // Multiple trackpads can call concurrently. Ignore frames from a
             // device other than the one that owns the in-flight gesture.
             if state.tracking, state.device != device { return nil }
+            if state.tracking {
+                if count == 0 {
+                    ClickGate.finish()
+                    // Arm the inertia tail for any 4-finger gesture, since the
+                    // system may scroll the page even when the swipe is too
+                    // short to trigger the volume action.
+                    if state.maxFingers >= 4 {
+                        ScrollGate.finish()
+                    }
+                } else {
+                    ClickGate.extend()
+                    if state.maxFingers >= 4 {
+                        ScrollGate.extend()
+                    }
+                }
+            }
 
             // Lift-off decides taps. The latched peak finger count survives
             // staggered lift-off frames (4 -> 3 -> 2 -> 1 -> 0).
@@ -150,6 +219,7 @@ private nonisolated enum GestureRecognizer {
 
             guard count <= 4 else {
                 // Palm/noise contact: discard this touch entirely.
+                ClickGate.finish()
                 state = State()
                 return nil
             }
@@ -162,6 +232,8 @@ private nonisolated enum GestureRecognizer {
                 guard count == 3 || count == 4 else { return nil }
                 state = State()
                 state.tracking = true
+                ClickGate.extend()
+                if count == 4 { ScrollGate.extend() }
                 state.device = device
                 state.maxFingers = count
                 state.startDate = timestamp
@@ -174,6 +246,7 @@ private nonisolated enum GestureRecognizer {
 
             guard !state.fired else { return nil }
             guard timestamp - state.startDate <= gestureDurationLimit else {
+                ClickGate.finish()
                 state = State()
                 return nil
             }
@@ -185,6 +258,7 @@ private nonisolated enum GestureRecognizer {
                 let dy = state.lastY - state.startY
                 if sqrt(dx * dx + dy * dy) < settleMovement {
                     state.maxFingers = count
+                    if count == 4 { ScrollGate.extend() }
                     state.startDate = timestamp
                     state.startX = x
                     state.startY = y
@@ -261,6 +335,32 @@ private let contactCallback: MTContactCallback = { device, contacts, fingerCount
     return 0
 }
 
+/// Drops left/right clicks generated by the trackpad while a 3- or
+/// 4-finger gesture is active. Middle clicks are left alone so our own
+/// 3-finger-tap action still passes through.
+///
+/// Also swallows the scroll events the system emits for a 4-finger swipe so
+/// the frontmost app does not scroll at the same time.
+private let eventTapCallback: @convention(c) (CGEventTapProxy, CGEventType, CGEvent, UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? = { _, type, event, _ in
+    switch type {
+    case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp:
+        return ClickGate.isActive ? nil : Unmanaged.passUnretained(event)
+    case .scrollWheel:
+        if ScrollGate.isActive {
+            return nil
+        }
+        // After lift-off only inertia is left to swallow: let a fresh
+        // two-finger scroll through, but not the swiped page coasting.
+        if ScrollGate.isMomentumSuppressed,
+           event.getIntegerValueField(.scrollWheelEventMomentumPhase) != 0 {
+            return nil
+        }
+        return Unmanaged.passUnretained(event)
+    default:
+        return Unmanaged.passUnretained(event)
+    }
+}
+
 // MARK: - Actions
 
 private enum SystemVolume {
@@ -314,14 +414,27 @@ private enum MediaKeys {
         return true
     }
 
-    static func post(_ keyCode: CGKeyCode) {
+    /// Posts a genuine media key event. A regular `CGEvent` with virtualKey
+    /// 160 is Mission Control; media keys are system-defined events carrying
+    /// an `NX_KEYTYPE_*` code in `data1`. Only the key-down half is sent:
+    /// some players act on both key-down and key-up, which would toggle twice.
+    static func playPause() {
         guard accessGranted else { return }
-        guard let source = CGEventSource(stateID: .hidSystemState),
-              let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false)
-        else { return }
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
+        let keyType = 16 // NX_KEYTYPE_PLAY
+        let data = (keyType << 16) | 0xA00
+        let flags = NSEvent.ModifierFlags(rawValue: 0xA00)
+        guard let event = NSEvent.otherEvent(
+            with: .systemDefined,
+            location: .zero,
+            modifierFlags: flags,
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            subtype: 8,
+            data1: data,
+            data2: -1
+        ), let cgEvent = event.cgEvent else { return }
+        cgEvent.post(tap: .cghidEventTap)
     }
 
     static func middleClick() {
@@ -352,12 +465,17 @@ final class GestureController {
     static let shared = GestureController()
 
     private var devices: [MTDeviceRef] = []
+    private var clickTap: CFMachPort?
+    private var clickTapSource: CFRunLoopSource?
+    private var lastPlayPauseUptime: TimeInterval = 0
+    private var lastMiddleClickUptime: TimeInterval = 0
 
     private init() {}
 
     func start() {
         guard devices.isEmpty else { return }
         MediaKeys.requestAccessIfNeeded()
+        installClickTap()
         guard let api = MultitouchAPI.shared else {
             gestureLog.error("MultitouchSupport unavailable")
             return
@@ -381,6 +499,7 @@ final class GestureController {
     }
 
     func stop() {
+        removeClickTap()
         guard !devices.isEmpty, let api = MultitouchAPI.shared else {
             devices.removeAll()
             return
@@ -394,6 +513,49 @@ final class GestureController {
         gestureLog.info("Stopped")
     }
 
+    private func installClickTap() {
+        guard clickTap == nil else { return }
+        guard AXIsProcessTrusted() else {
+            gestureLog.error("Accessibility access is disabled; cannot suppress trackpad input")
+            return
+        }
+
+        let types: [CGEventType] = [
+            .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+            .scrollWheel
+        ]
+        let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
+        guard let tap = CGEvent.tapCreate(
+            tap: .cghidEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: eventTapCallback,
+            userInfo: nil
+        ) else {
+            gestureLog.error("Could not create input suppression tap")
+            return
+        }
+
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        clickTap = tap
+        clickTapSource = source
+        gestureLog.info("Input suppression installed")
+    }
+
+    private func removeClickTap() {
+        guard let tap = clickTap else { return }
+        CGEvent.tapEnable(tap: tap, enable: false)
+        if let source = clickTapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        CFMachPortInvalidate(tap)
+        clickTap = nil
+        clickTapSource = nil
+    }
+
     fileprivate func perform(_ action: GestureAction) {
         switch action {
         case .volumeUp:
@@ -403,9 +565,17 @@ final class GestureController {
             SystemVolume.adjust(by: -0.05)
             gestureLog.info("Volume down")
         case .playPause:
-            MediaKeys.post(160)
+            // Collapse duplicate callbacks from the same physical tap.
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastPlayPauseUptime > 0.2 else { return }
+            lastPlayPauseUptime = now
+            MediaKeys.playPause()
             gestureLog.info("Play / Pause")
         case .middleClick:
+            // Collapse duplicate callbacks from the same physical tap.
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastMiddleClickUptime > 0.2 else { return }
+            lastMiddleClickUptime = now
             MediaKeys.middleClick()
             gestureLog.info("Middle click")
         }
