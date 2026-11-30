@@ -10,8 +10,17 @@ struct ContentView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("MacGestures")
-                .font(.headline)
+            HStack {
+                Text("MacGestures")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    NSApp.terminate(nil)
+                } label: {
+                    Image(systemName: "power")
+                }
+                .help("Quit MacGestures")
+            }
 
             Divider()
 
@@ -22,18 +31,6 @@ struct ContentView: View {
                     Text(gesture.1)
                         .foregroundStyle(.secondary)
                 }
-            }
-
-            Divider()
-
-            HStack {
-                Spacer()
-                Button {
-                    NSApp.terminate(nil)
-                } label: {
-                    Image(systemName: "power")
-                }
-                .help("Quit MacGestures")
             }
         }
         .padding(12)
