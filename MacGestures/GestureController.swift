@@ -1,7 +1,5 @@
 import AppKit
 import ApplicationServices
-import AudioToolbox
-import CoreAudio
 import CoreFoundation
 import CoreGraphics
 import Foundation
@@ -75,28 +73,90 @@ private enum MTLayout {
     }
 }
 
-/// Suppresses trackpad-generated left/right clicks while a 3- or 4-finger
-/// gesture is in progress, so tap-to-click and secondary-click don't also fire.
+/// Suppresses tap-generated left/right clicks while a 3- or 4-finger gesture
+/// is in progress without swallowing mouse sequences used by three-finger drag.
 private nonisolated enum ClickGate {
+    private enum MouseButton: Hashable {
+        case left
+        case right
+    }
+
     private struct State {
         var suppressedUntil: CFAbsoluteTime = 0
+        var gestureInProgress = false
+        var fingerCount = 0
+        var passedThroughButtons: Set<MouseButton> = []
+        var suppressedButtons: Set<MouseButton> = []
+        // A three-finger left-down is replayed only if a drag event follows.
+        var pendingLeftDragDown: CGEvent?
     }
 
     private static let lock = OSAllocatedUnfairLock(initialState: State())
 
-    static var isActive: Bool {
-        lock.withLock { CFAbsoluteTimeGetCurrent() < $0.suppressedUntil }
-    }
-
     /// Holds suppression for the lifetime of an active gesture.
-    static func extend() {
-        lock.withLock { $0.suppressedUntil = CFAbsoluteTimeGetCurrent() + 1.5 }
+    static func extend(fingers: Int) {
+        lock.withLock {
+            $0.suppressedUntil = CFAbsoluteTimeGetCurrent() + 1.5
+            $0.gestureInProgress = true
+            $0.fingerCount = fingers
+        }
     }
 
     /// Releases suppression shortly after lift-off, since the system click can
     /// arrive a frame or two after the final touch frame.
-    static func finish() {
-        lock.withLock { $0.suppressedUntil = CFAbsoluteTimeGetCurrent() + 0.25 }
+    static func finish(fingers: Int) {
+        lock.withLock {
+            $0.suppressedUntil = CFAbsoluteTimeGetCurrent() + 0.25
+            $0.gestureInProgress = false
+            $0.fingerCount = fingers
+        }
+    }
+
+    static func shouldSuppress(_ type: CGEventType, event: CGEvent, proxy: CGEventTapProxy) -> Bool {
+        let button: MouseButton
+        switch type {
+        case .leftMouseDown, .leftMouseDragged, .leftMouseUp:
+            button = .left
+        case .rightMouseDown, .rightMouseDragged, .rightMouseUp:
+            button = .right
+        default:
+            return false
+        }
+
+        let (shouldSuppress, replayDown) = lock.withLock { state -> (Bool, CGEvent?) in
+            let isActive = CFAbsoluteTimeGetCurrent() < state.suppressedUntil
+            switch type {
+            case .leftMouseDown, .rightMouseDown:
+                guard isActive else {
+                    state.passedThroughButtons.insert(button)
+                    return (false, nil)
+                }
+                if state.gestureInProgress, state.fingerCount == 3, button == .left {
+                    state.pendingLeftDragDown = event.copy()
+                }
+                state.suppressedButtons.insert(button)
+                return (true, nil)
+            case .leftMouseDragged, .rightMouseDragged:
+                var replayDown: CGEvent?
+                if button == .left, let pendingDown = state.pendingLeftDragDown {
+                    replayDown = pendingDown
+                    state.pendingLeftDragDown = nil
+                    state.suppressedButtons.remove(button)
+                    state.passedThroughButtons.insert(button)
+                }
+                return (state.suppressedButtons.contains(button), replayDown)
+            case .leftMouseUp, .rightMouseUp:
+                if state.passedThroughButtons.remove(button) != nil { return (false, nil) }
+                if button == .left { state.pendingLeftDragDown = nil }
+                if state.suppressedButtons.remove(button) != nil { return (true, nil) }
+                return (isActive, nil)
+            default:
+                return (false, nil)
+            }
+        }
+
+        if let replayDown { replayDown.tapPostEvent(proxy) }
+        return shouldSuppress
     }
 }
 
@@ -176,7 +236,7 @@ private nonisolated enum GestureRecognizer {
             if state.tracking, state.device != device { return nil }
             if state.tracking {
                 if count == 0 {
-                    ClickGate.finish()
+                    ClickGate.finish(fingers: state.maxFingers)
                     // Arm the inertia tail for any 4-finger gesture, since the
                     // system may scroll the page even when the swipe is too
                     // short to trigger the volume action.
@@ -184,7 +244,7 @@ private nonisolated enum GestureRecognizer {
                         ScrollGate.finish()
                     }
                 } else {
-                    ClickGate.extend()
+                    ClickGate.extend(fingers: max(state.maxFingers, count))
                     if state.maxFingers >= 4 {
                         ScrollGate.extend()
                     }
@@ -215,7 +275,7 @@ private nonisolated enum GestureRecognizer {
 
             guard count <= 4 else {
                 // Palm/noise contact: discard this touch entirely.
-                ClickGate.finish()
+                ClickGate.finish(fingers: state.maxFingers)
                 state = State()
                 return nil
             }
@@ -228,7 +288,7 @@ private nonisolated enum GestureRecognizer {
                 guard count == 3 || count == 4 else { return nil }
                 state = State()
                 state.tracking = true
-                ClickGate.extend()
+                ClickGate.extend(fingers: count)
                 if count == 4 { ScrollGate.extend() }
                 state.device = device
                 state.maxFingers = count
@@ -242,7 +302,7 @@ private nonisolated enum GestureRecognizer {
 
             guard !state.fired else { return nil }
             guard timestamp - state.startDate <= gestureDurationLimit else {
-                ClickGate.finish()
+                ClickGate.finish(fingers: state.maxFingers)
                 state = State()
                 return nil
             }
@@ -254,6 +314,7 @@ private nonisolated enum GestureRecognizer {
                 let dy = state.lastY - state.startY
                 if dx * dx + dy * dy < settleMovement * settleMovement {
                     state.maxFingers = count
+                    ClickGate.extend(fingers: count)
                     if count == 4 { ScrollGate.extend() }
                     state.startDate = timestamp
                     state.startX = x
@@ -343,16 +404,20 @@ private let contactCallback: MTContactCallback = { device, contacts, fingerCount
     return 0
 }
 
-/// Drops left/right clicks generated by the trackpad while a 3- or
-/// 4-finger gesture is active. Middle clicks are left alone so our own
-/// 3-finger-tap action still passes through.
+/// Drops left/right clicks generated by taps while a 3- or 4-finger gesture
+/// is active. A three-finger left-down is held until movement produces a drag
+/// event, so clicks stay suppressed while three-finger drag remains usable.
+/// Middle clicks are left alone so our own three-finger-tap action still
+/// passes through.
 ///
 /// Also swallows the scroll events the system emits for a 4-finger swipe so
 /// the frontmost app does not scroll at the same time.
-private let eventTapCallback: @convention(c) (CGEventTapProxy, CGEventType, CGEvent, UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? = { _, type, event, _ in
+private let eventTapCallback: @convention(c) (CGEventTapProxy, CGEventType, CGEvent, UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? = { proxy, type, event, _ in
     switch type {
     case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp:
-        return ClickGate.isActive ? nil : Unmanaged.passUnretained(event)
+        return ClickGate.shouldSuppress(type, event: event, proxy: proxy) ? nil : Unmanaged.passUnretained(event)
+    case .leftMouseDragged, .rightMouseDragged:
+        return ClickGate.shouldSuppress(type, event: event, proxy: proxy) ? nil : Unmanaged.passUnretained(event)
     case .scrollWheel:
         // After lift-off only inertia is left to swallow: let a fresh
         // two-finger scroll through, but not the swiped page coasting.
@@ -369,41 +434,6 @@ private let eventTapCallback: @convention(c) (CGEventTapProxy, CGEventType, CGEv
 
 // MARK: - Actions
 
-private enum SystemVolume {
-    private static let systemObject = AudioObjectID(kAudioObjectSystemObject)
-
-    private static func defaultOutputDevice() -> AudioDeviceID? {
-        var deviceID: AudioDeviceID = 0
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let status = AudioObjectGetPropertyData(systemObject, &address, 0, nil, &size, &deviceID)
-        return status == noErr ? deviceID : nil
-    }
-
-    private static var volumeAddress: AudioObjectPropertyAddress {
-        AudioObjectPropertyAddress(
-            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-            mScope: kAudioDevicePropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-    }
-
-    static func adjust(by delta: Float) {
-        guard let deviceID = defaultOutputDevice() else { return }
-        var volume: Float = 0
-        var size = UInt32(MemoryLayout<Float>.size)
-        var address = volumeAddress
-        let read = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &volume)
-        guard read == noErr else { return }
-        volume = min(1, max(0, volume + delta))
-        AudioObjectSetPropertyData(deviceID, &address, 0, nil, size, &volume)
-    }
-}
-
 private enum MediaKeys {
     /// Prompts once at launch so the first tap is not silently discarded.
     static func requestAccessIfNeeded() {
@@ -416,15 +446,21 @@ private enum MediaKeys {
         AXIsProcessTrusted()
     }
 
+    private enum KeyType {
+        static let soundUp = 0   // NX_KEYTYPE_SOUND_UP
+        static let soundDown = 1 // NX_KEYTYPE_SOUND_DOWN
+        static let play = 16     // NX_KEYTYPE_PLAY
+    }
+
     /// Posts a genuine media key event. A regular `CGEvent` with virtualKey
     /// 160 is Mission Control; media keys are system-defined events carrying
-    /// an `NX_KEYTYPE_*` code in `data1`. Only the key-down half is sent:
-    /// some players act on both key-down and key-up, which would toggle twice.
-    static func playPause() {
+    /// an `NX_KEYTYPE_*` code in `data1`, with 0xA00 / 0xB00 marking the
+    /// key-down and key-up halves. Letting the system handle these avoids
+    /// touching CoreAudio, which logs HAL factory warnings on first use.
+    private static func post(_ keyType: Int, keyUp: Bool = false) {
         guard accessGranted else { return }
-        let keyType = 16 // NX_KEYTYPE_PLAY
-        let data = (keyType << 16) | 0xA00
         let flags = NSEvent.ModifierFlags(rawValue: 0xA00)
+        let data = (keyType << 16) | (keyUp ? 0xB00 : 0xA00)
         guard let event = NSEvent.otherEvent(
             with: .systemDefined,
             location: .zero,
@@ -437,6 +473,22 @@ private enum MediaKeys {
             data2: -1
         ), let cgEvent = event.cgEvent else { return }
         cgEvent.post(tap: .cghidEventTap)
+    }
+
+    /// Only the key-down half is sent: some players act on both halves, which
+    /// would toggle twice.
+    static func playPause() {
+        post(KeyType.play)
+    }
+
+    static func volumeUp() {
+        post(KeyType.soundUp)
+        post(KeyType.soundUp, keyUp: true)
+    }
+
+    static func volumeDown() {
+        post(KeyType.soundDown)
+        post(KeyType.soundDown, keyUp: true)
     }
 
     static func middleClick() {
@@ -512,6 +564,7 @@ final class GestureController {
 
         let types: [CGEventType] = [
             .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+            .leftMouseDragged, .rightMouseDragged,
             .scrollWheel
         ]
         let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
@@ -545,9 +598,9 @@ final class GestureController {
     fileprivate func perform(_ action: GestureAction) {
         switch action {
         case .volumeUp:
-            SystemVolume.adjust(by: 0.05)
+            MediaKeys.volumeUp()
         case .volumeDown:
-            SystemVolume.adjust(by: -0.05)
+            MediaKeys.volumeDown()
         case .playPause:
             // Collapse duplicate callbacks from the same physical tap.
             let now = ProcessInfo.processInfo.systemUptime
